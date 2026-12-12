@@ -4289,6 +4289,390 @@ This summary does not replace those notices or the license terms of individual c
 
     private var pendingVideoInfo: FFProbeInspector.VideoInfo? = null
 
+    private fun loadKpmResearchForCurrentMedia(
+        displayWhenReady: Boolean = true,
+        forceRefresh: Boolean = false,
+        source: String = "unspecified"
+    ) {
+        DiagLog.append(
+            "KPMEstimate",
+            "refresh entry source=$source " +
+                "processingActive=${ProcessingService.isProcessingActive}"
+        )
+        updateEstimateDebugOverlay(
+            "refresh source=$source processing=${ProcessingService.isProcessingActive}"
+        )
+        val baseIdentity = buildPreRunEstimateIdentity(generation = 0L)
+        if (baseIdentity == null) {
+            updateEstimateDebugOverlay("invalid identity source=$source")
+            if (lastPreRunEstimateIdentity != null || activePreRunEstimateRequest != null) {
+                invalidatePreRunEstimate()
+                lastPreRunEstimateIdentity = null
+            } else {
+                hidePreRunEstimate()
+            }
+            return
+        }
+
+        val identityChanged = forceRefresh ||
+            lastPreRunEstimateIdentity?.sameRequest(baseIdentity) != true
+        if (identityChanged) {
+            preRunEstimateRequestGeneration++
+            kpmResearchCoordinator.invalidate()
+            activePreRunEstimateRequest = null
+            hidePreRunEstimate()
+        }
+        val requestIdentity = baseIdentity.copy(
+            generation = preRunEstimateRequestGeneration
+        )
+        lastPreRunEstimateIdentity = requestIdentity
+        val generation = requestIdentity.generation
+        val mode = requestIdentity.selectedMode
+        val info = pendingVideoInfo
+        val uri = pendingUri
+        val codec = requestIdentity.inputVideoCodec
+        val duration = requestIdentity.sourceDurationSeconds
+        val unavailableReason = KpmEstimateModel.preRunUnavailableReason(
+            mediaLoaded = uri != null,
+            inspectionSucceeded = info != null,
+            selectedMode = mode,
+            inputVideoCodec = codec,
+            sourceDurationSeconds = duration,
+            processingActive = ProcessingService.isProcessingActive
+        ) ?: if (!requestIdentity.hasValidWorkload()) "invalid_segment_workload" else null
+        if (unavailableReason != null || info == null || uri == null) {
+            val reason = unavailableReason ?: "media_identity_unavailable"
+            Log.i(
+                tag,
+                "Pre-run GMM estimate unavailable: generation=$generation " +
+                    "mode=$mode codec=${KpmEstimateModel.normalizeVideoCodec(codec)} " +
+                    "duration=$duration reason=$reason"
+            )
+            DiagLog.append(
+                "KPMEstimate",
+                "unavailable generation=$generation mode=$mode " +
+                    "codec=${KpmEstimateModel.normalizeVideoCodec(codec)} " +
+                    "duration=$duration reason=$reason"
+            )
+            return
+        }
+        val streams = when {
+            radioAudioOnly.isChecked -> StreamSelection.AUDIO_ONLY
+            radioVideoOnly.isChecked -> StreamSelection.VIDEO_ONLY
+            else -> StreamSelection.BOTH
+        }
+        activePreRunEstimateRequest = requestIdentity
+        updateEstimateDebugOverlay(
+            "requested gen=$generation mode=$mode segmentation=" +
+                "${requestIdentity.segmentationEnabled} removed=" +
+                "${requestIdentity.totalRemovedDurationSeconds} kept=" +
+                "${requestIdentity.effectiveKeptDurationSeconds}"
+        )
+        DiagLog.append(
+            "KPMEstimate",
+            "requested generation=$generation mediaId=${Integer.toHexString(uri.toString().hashCode())} " +
+                "mode=$mode codec=${KpmEstimateModel.normalizeVideoCodec(codec)} " +
+                "duration=$duration segmentation=${requestIdentity.segmentationEnabled} " +
+                "selected=${requestIdentity.selectedSegmentIndexes} " +
+                "segmentCount=${requestIdentity.segmentCount} " +
+                "removed=${requestIdentity.totalRemovedDurationSeconds} " +
+                "kept=${requestIdentity.effectiveKeptDurationSeconds}"
+        )
+        kpmResearchCoordinator.loadPreRunEstimate(
+            context = applicationContext,
+            streamSelectionSnapshot = streams.name,
+            estimateRequestIdentity = requestIdentity
+        ).whenComplete { estimate, failure ->
+            if (failure != null) {
+                Log.w(tag, "KPM pre-run research load failed", failure)
+            }
+            runOnUiThread {
+                val currentIdentity = buildPreRunEstimateIdentity(generation)
+                if (currentIdentity == null ||
+                    activePreRunEstimateRequest?.matches(currentIdentity) != true ||
+                    ProcessingService.isProcessingActive
+                ) {
+                    updateEstimateDebugOverlay(
+                        "discarded gen=$generation processing=" +
+                            "${ProcessingService.isProcessingActive}"
+                    )
+                    DiagLog.append(
+                        "KPMEstimate",
+                        "discarded stale result generation=$generation " +
+                            "mediaId=${Integer.toHexString(uri.toString().hashCode())}"
+                    )
+                    return@runOnUiThread
+                }
+                if (!displayWhenReady) return@runOnUiThread
+                if (failure != null) {
+                    updateEstimateDebugOverlay(
+                        "hidden gen=$generation failure=true estimateNull=${estimate == null}"
+                    )
+                    DiagLog.append(
+                        "KPMEstimate",
+                        "hidden generation=$generation " +
+                            "mediaId=${Integer.toHexString(uri.toString().hashCode())} " +
+                            "reason=research_error"
+                    )
+                    hidePreRunEstimate()
+                    return@runOnUiThread
+                }
+                if (estimate == null) {
+                    updateEstimateDebugOverlay(
+                        "shown gen=$generation estimateNull=true reason=insufficient_cohort"
+                    )
+                    DiagLog.append(
+                        "KPMEstimate",
+                        "shown generation=$generation " +
+                            "mediaId=${Integer.toHexString(uri.toString().hashCode())} " +
+                            "reason=insufficient_cohort"
+                    )
+                    preRunEstimateView.text =
+                        getString(R.string.kpm_estimate_need_more_attempts)
+                    preRunEstimateView.visibility = View.VISIBLE
+                    return@runOnUiThread
+                }
+                val formattedDuration = KpmEstimateModel.displayDuration(
+                    estimate,
+                    ProcessingService.isProcessingActive
+                )
+                if (formattedDuration == null) {
+                    Log.w(tag, "KPM pre-run estimate produced an invalid duration")
+                    preRunEstimateView.text =
+                        getString(R.string.kpm_estimate_need_more_attempts)
+                    preRunEstimateView.visibility = View.VISIBLE
+                    return@runOnUiThread
+                }
+
+                val formattedRange = KpmEstimateModel.displayDurationRange(
+                    estimate,
+                    ProcessingService.isProcessingActive
+                )
+                preRunEstimateView.text = if (formattedRange != null) {
+                    getString(
+                        R.string.kpm_estimated_processing_time_range,
+                        formattedRange.first,
+                        formattedRange.second
+                    )
+                } else {
+                    getString(
+                        R.string.kpm_estimated_processing_time,
+                        formattedDuration
+                    )
+                }
+                preRunEstimateView.visibility = View.VISIBLE
+                updateEstimateDebugOverlay(
+                    "shown gen=$generation estimate=$formattedDuration"
+                )
+                if (this::gmmDebugOverlay.isInitialized) {
+                    val updateGmmDebug = {
+                        gmmDebugOverlay.text = buildString {
+                            append("GMM DEBUG: ")
+                            append("range=${estimate.estimateRangeSeconds} ")
+                            append("estimate=${estimate.estimatedProcessingSeconds} ")
+                            append("coefficient=${estimate.coefficient} ")
+                            append("duration=${estimate.sourceDurationSeconds}")
+                        }
+                    }
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        updateGmmDebug()
+                    } else {
+                        runOnUiThread { updateGmmDebug() }
+                    }
+                }
+                DiagLog.append(
+                    "KPMEstimate",
+                    "shown generation=$generation " +
+                        "mediaId=${Integer.toHexString(uri.toString().hashCode())} " +
+                        "estimateSeconds=${estimate.estimatedProcessingSeconds}"
+                )
+            }
+        }
+    }
+
+    private fun buildPreRunEstimateIdentity(
+        generation: Long
+    ): KpmEstimateRequestIdentity? {
+        val uri = pendingUri ?: return null
+        val info = pendingVideoInfo ?: return null
+        val mode = when {
+            radioHwAccurate.isChecked -> "hw"
+            radioSwAccurate.isChecked -> "sw"
+            else -> "fast"
+        }
+        val segmentationEnabled = this::processWithoutSegmentsCheckBox.isInitialized &&
+            processWithoutSegmentsCheckBox.isChecked
+        val selectedIndexes = selectedSegmentIndexes.sorted()
+        val duration = info.durationSec
+        val canonicalSegments = currentSegments.mapIndexed { index, segment ->
+            val category = segment.category
+            "${category.length}:$category:${segment.start.toBits()}:" +
+                "${segment.end.toBits()}:${segment.endIsOpen}:${index in selectedSegmentIndexes}"
+        }.joinToString("|")
+        val selectedIndexesValid = selectedIndexes.all {
+            it in currentSegments.indices && it !in invalidSegmentIndexes
+        }
+        val effectiveSegments = when {
+            !segmentationEnabled -> emptyList()
+            selectedIndexes.isNotEmpty() -> selectedIndexes.mapNotNull(currentSegments::getOrNull)
+            localSegments != null -> localSegments.orEmpty()
+            else -> emptyList()
+        }
+        val effectiveSegmentsCanonical = effectiveSegments.mapIndexed { index, segment ->
+            val category = segment.category
+            "$index:${category.length}:$category:${segment.start.toBits()}:" +
+                "${segment.end.toBits()}:${segment.endIsOpen}"
+        }.joinToString("|")
+        var workloadValid = selectedIndexesValid
+        var removedDuration: Double? = 0.0
+        val requestSegmentsCanonical =
+            "$canonicalSegments#effective=$effectiveSegmentsCanonical"
+        if (segmentationEnabled) {
+            val removed = effectiveSegments.sumOf { segment ->
+                if (!segment.start.isFinite() || segment.start < 0.0) {
+                    workloadValid = false
+                    return@sumOf 0.0
+                }
+                val end = when {
+                    segment.endIsOpen -> duration
+                    segment.end.isFinite() -> segment.end.coerceAtMost(duration ?: segment.end)
+                    else -> null
+                }
+                if (end == null || !end.isFinite() || end <= segment.start ||
+                    (duration != null && segment.start >= duration)
+                ) {
+                    workloadValid = false
+                    0.0
+                } else {
+                    (end - segment.start).coerceAtLeast(0.0)
+                }
+            }
+            removedDuration = removed.takeIf { it.isFinite() && workloadValid }
+            if (removedDuration != null && duration != null && removedDuration > duration) {
+                workloadValid = false
+                removedDuration = null
+            }
+        }
+        val keptDuration = if (workloadValid && duration?.isFinite() == true &&
+            duration > 0.0 && removedDuration != null
+        ) {
+            (duration - removedDuration).takeIf { it.isFinite() && it >= 0.0 }
+        } else {
+            null
+        }
+        if (segmentationEnabled && selectedIndexes.isNotEmpty() &&
+            (removedDuration == null || keptDuration == null)
+        ) {
+            workloadValid = false
+        }
+        val estimateCodec = if (isAudioOnlyJob(pendingUri, info)) {
+            info.audioCodec
+        } else {
+            info.videoCodec
+        }
+        val estimateStreamKind = when {
+            isAudioOnlyJob(pendingUri, info) -> "audio-only"
+            manualStreamSelection == StreamSelection.VIDEO_ONLY -> "video-only"
+            manualStreamSelection == StreamSelection.AUDIO_ONLY -> "audio-only"
+            else -> "both"
+        }
+        val estimateOutputEncoderName = if (estimateStreamKind == "audio-only") {
+            selectedAudioEncoder ?: policyPreviewAudioEncoder
+        } else {
+            selectedVideoEncoder ?: policyPreviewVideoEncoder
+        }
+        val resolvedOutputFamily = estimateOutputEncoderName
+            ?.let { EncoderCatalog.find(encoderCatalog, it)?.codecFamily }
+            ?: estimateOutputEncoderName
+        val estimateOutputCodec = KpmEstimateModel.normalizeVideoCodec(
+            resolvedOutputFamily ?: estimateCodec
+        )
+        return KpmEstimateRequestIdentity(
+            generation = generation,
+            mediaIdentity = uri.toString(),
+            selectedMode = mode,
+            streamKind = estimateStreamKind,
+            inputVideoCodec = estimateCodec,
+            outputCodec = estimateOutputCodec,
+            sourceDurationSeconds = duration,
+            segmentationEnabled = segmentationEnabled,
+            selectedSegmentIndexes = selectedIndexes,
+            segmentCount = currentSegments.size,
+            totalRemovedDurationSeconds = removedDuration,
+            effectiveKeptDurationSeconds = keptDuration,
+            segmentSelectionCanonical = requestSegmentsCanonical,
+            workloadValid = workloadValid
+        )
+    }
+
+    private fun invalidatePreRunEstimate() {
+        preRunEstimateRequestGeneration++
+        kpmResearchCoordinator.invalidate()
+        lastPreRunEstimateIdentity = null
+        hidePreRunEstimate()
+    }
+
+    private fun schedulePreRunEstimateRefresh(source: String) {
+        estimateRefreshRunnable?.let(estimateRefreshHandler::removeCallbacks)
+        val runnable = Runnable {
+            estimateRefreshRunnable = null
+            loadKpmResearchForCurrentMedia(source = source)
+        }
+        estimateRefreshRunnable = runnable
+        estimateRefreshHandler.postDelayed(runnable, 50L)
+    }
+
+    private fun schedulePostCompletionKpmRefresh() {
+        val deadlineMs = System.currentTimeMillis() + 5_000L
+
+        val runnable = object : Runnable {
+            override fun run() {
+                if (ProcessingService.isProcessingActive) {
+                    if (System.currentTimeMillis() < deadlineMs) {
+                        estimateRefreshHandler.postDelayed(this, 100L)
+                    }
+                    return
+                }
+
+                loadKpmResearchForCurrentMedia(
+                    displayWhenReady = false,
+                    forceRefresh = true
+                )
+            }
+        }
+
+        estimateRefreshHandler.postDelayed(runnable, 100L)
+    }
+
+    private fun updateEstimateDebugOverlay(message: String) {
+        if (!this::estimateDebugOverlay.isInitialized) return
+        val update = {
+            estimateDebugOverlay.text = "ESTIMATE DEBUG: $message"
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            update()
+        } else {
+            runOnUiThread { update() }
+        }
+    }
+
+    private fun hidePreRunEstimate() {
+        activePreRunEstimateRequest = null
+        if (this::gmmDebugOverlay.isInitialized) {
+            gmmDebugOverlay.text = "GMM DEBUG: no active estimate"
+        }
+        if (!this::preRunEstimateView.isInitialized) return
+        val hide = {
+            preRunEstimateView.visibility = View.GONE
+            preRunEstimateView.text = ""
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            hide()
+        } else {
+            runOnUiThread { hide() }
+        }
+    }
+
     private fun renderDetectedCategories() {
         segmentCategoryContainer.removeAllViews()
         dynamicCategoryCheckboxes.clear()
