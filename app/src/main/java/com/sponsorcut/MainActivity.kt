@@ -2649,6 +2649,7 @@ class MainActivity : Activity() {
                         DiagLog.append("UI", "video codec selected: ${encoder.name}")
 
                         refreshOutputOptionsSafely("video encoder selection")
+                        schedulePreRunEstimateRefresh("video_codec_change")
                     }
 
                     override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -2672,6 +2673,7 @@ class MainActivity : Activity() {
                         DiagLog.append("UI", "audio codec selected: ${encoder.name}")
 
                         refreshOutputOptionsSafely("audio encoder selection")
+                        schedulePreRunEstimateRefresh("audio_codec_change")
                     }
 
                     override fun onNothingSelected(parent: AdapterView<*>?) = Unit
