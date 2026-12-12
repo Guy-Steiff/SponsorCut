@@ -223,6 +223,20 @@ class MainActivity : Activity() {
     private lateinit var cancelButton: Button
     private lateinit var logButton: Button
     private lateinit var saveLogButton: Button
+    private lateinit var saveReportButton: Button
+    private var completedKpmJobId: String? = null
+    private var completedKpmRestoreGeneration = 0L
+    private lateinit var preRunEstimateView: TextView
+    private lateinit var estimateDebugOverlay: TextView
+    private lateinit var processGateOverlay: TextView
+    private lateinit var gmmDebugOverlay: TextView
+    private var preRunEstimateRequestGeneration = 0L
+    private val estimateRefreshHandler = Handler(Looper.getMainLooper())
+    private var estimateRefreshRunnable: Runnable? = null
+    private var activePreRunEstimateRequest: KpmEstimateRequestIdentity? = null
+    private var lastPreRunEstimateIdentity: KpmEstimateRequestIdentity? = null
+    private lateinit var liveEtaView: TextView
+    private val kpmResearchCoordinator = KpmResearchCoordinator()
     private lateinit var logView: TextView
     private lateinit var donationView: LinearLayout
     private lateinit var databaseStatusView: TextView
